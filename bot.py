@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -321,80 +322,248 @@ def _thumb_time(meta) -> float:
     return min(duration * 0.25, 15 * 60)
 
 
-def _clean_movie_title(filename: str) -> tuple[str, str | None]:
-    stem = re.sub(r"\.[a-zA-Z0-9]{2,4}$", "", filename)
-    stem = re.sub(r"(\.part\d+|\bpart\s*\d+\b)", "", stem, flags=re.IGNORECASE)
-    name = re.sub(r"[._]", " ", stem)
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
-    year = year_match.group(1) if year_match else None
+_SERIES_TAG_RE = re.compile(
+    r"\b(s\d{1,2}e\d{1,2}|s\d{1,2}|season\s*\d+|episode\s*\d+)\b",
+    re.IGNORECASE,
+)
+_RELEASE_TAG_RE = re.compile(
+    r"\b(s\d{1,2}e\d{1,2}|s\d{1,2}|season\s*\d+|episode\s*\d+|"
+    r"2160p|1080p|720p|480p|360p|4k|uhd|hdr\d*|bluray|blu-ray|bdrip|brrip|"
+    r"web-?dl|web-?rip|webrip|hdrip|dvdrip|hdtc|hdcam|cam|telesync|remux|"
+    r"x264|x265|h\.?264|h\.?265|hevc|avc|10bit|8bit|aac[\d.]*|ac3|eac3|ddp?[\d.]*|dts|atmos|truehd|"
+    r"sub\s*indo|indo\s*sub|nf|amzn|dsnp|hmax|atvp|uncut|extended|remastered|proper|repack|"
+    r"yts(\.mx)?|pahe|rarbg|psa)\b",
+    re.IGNORECASE,
+)
+_YEAR_RE = re.compile(r"(?:^|[\s(\[{])((?:19|20)\d{2})(?=$|[\s)\]}])")
 
-    clean_regex = re.compile(
-        r"\b(s\d+e\d+|s\d+|season\s*\d+|episode\s*\d+|2160p|1080p|720p|480p|360p|4k|uhd|bluray|blu-ray|web-?dl|web-?rip|hdrip|dvdrip|hdtc|cam|telesync|remux|x264|x265|h\.?264|h\.?265|hevc|avc|10bit|aac\d*|ac3|ddp\d*(\.\d*)?|dts|atmos|yts(\.mx)?|pahe|rarbg|psa)\b",
-        re.IGNORECASE,
-    )
+
+def _parse_media_query(filename: str) -> tuple[str, str | None, bool]:
+    """Ekstrak (judul_bersih, tahun_rilis, is_series) dari nama file."""
+    stem = re.sub(r"\.[a-zA-Z0-9]{2,4}$", "", filename)
+    stem = re.sub(r"\.part\d+$", "", stem, flags=re.IGNORECASE)
+    name = re.sub(r"[._]", " ", stem)
+    is_series = bool(_SERIES_TAG_RE.search(name))
+
+    max_year = time.localtime().tm_year + 2
+    year_match = None
+    for m in _YEAR_RE.finditer(name):
+        val = int(m.group(1))
+        # Tahun rilis selalu berada setelah judul (start > 0), bukan judul film seperti "1917".
+        if m.start(1) > 0 and 1920 <= val <= max_year:
+            year_match = m
+
+    year = year_match.group(1) if year_match else None
     if year_match:
-        name = name[:year_match.start()]
-    else:
-        m = clean_regex.search(name)
-        if m:
-            name = name[:m.start()]
+        name = name[:year_match.start(1)]
+
+    tag_match = _RELEASE_TAG_RE.search(name)
+    if tag_match and tag_match.start() > 0:
+        name = name[:tag_match.start()]
 
     name = re.sub(r"[\[\(\{].*?[\]\)\}]", "", name)
-    name = clean_regex.sub("", name)
-    name = re.sub(r"[^a-zA-Z0-9\s'-]", " ", name)
+    name = _RELEASE_TAG_RE.sub("", name)
+    name = re.sub(r"[^\w\s'-]", " ", name)
     name = re.sub(r"\s+", " ", name).strip(" -'")
-    return name, year
+    return name, year, is_series
 
 
-def _get_backdrop_url(title: str, year: str | None = None) -> str | None:
+def _clean_movie_title(filename: str) -> tuple[str, str | None]:
+    title, year, _ = _parse_media_query(filename)
+    return title, year
+
+
+def _norm_title(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    norm = norm.lower().replace("&", " and ")
+    norm = re.sub(r"[^a-z0-9\s]", " ", norm)
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def _extract_year(text: str | None) -> int | None:
+    if not text:
+        return None
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", str(text))
+    return int(m.group(1)) if m else None
+
+
+def _score_candidate(
+    titles: list[str],
+    rel_year: int | None,
+    popularity: float,
+    query_title: str,
+    target_year: int | None,
+    max_year_diff: int | None,
+) -> float | None:
+    """Beri skor kecocokan kandidat TMDB/Cinemeta; None jika tahun jelas tidak cocok."""
+    if target_year is not None and max_year_diff is not None:
+        if rel_year is None or abs(rel_year - target_year) > max_year_diff:
+            return None
+
+    q_norm = _norm_title(query_title)
+    q_stripped = re.sub(r"^(the|a|an)\s+", "", q_norm)
+    q_tokens = set(q_norm.split())
+
+    best_title_score = 0.0
+    for raw in titles:
+        if not raw:
+            continue
+        c_norm = _norm_title(raw)
+        if not c_norm:
+            continue
+        c_stripped = re.sub(r"^(the|a|an)\s+", "", c_norm)
+        if c_norm == q_norm:
+            best_title_score = max(best_title_score, 1000.0)
+        elif c_stripped and c_stripped == q_stripped:
+            best_title_score = max(best_title_score, 850.0)
+        else:
+            c_tokens = set(c_norm.split())
+            overlap = len(q_tokens & c_tokens)
+            if overlap:
+                jaccard = overlap / len(q_tokens | c_tokens)
+                bonus = 300.0 if (q_norm in c_norm or c_norm in q_norm) else 0.0
+                best_title_score = max(best_title_score, bonus + 400.0 * jaccard)
+
+    year_score = 0.0
+    if target_year is not None and rel_year is not None:
+        if rel_year == target_year:
+            year_score = 500.0
+        elif abs(rel_year - target_year) == 1:
+            year_score = 100.0
+
+    return best_title_score + year_score + min(max(popularity, 0.0), 50.0)
+
+
+def _fetch_json(url: str, timeout: int = 5) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _pick_tmdb_backdrop(
+    results: list[dict],
+    query_title: str,
+    target_year: int | None,
+    max_year_diff: int | None,
+) -> str | None:
+    best_score = -1.0
+    best_path = None
+    for item in results:
+        backdrop = item.get("backdrop_path")
+        if not backdrop:
+            continue
+        titles = [
+            item.get("title") or "",
+            item.get("original_title") or "",
+            item.get("name") or "",
+            item.get("original_name") or "",
+        ]
+        rel_year = _extract_year(item.get("release_date") or item.get("first_air_date"))
+        score = _score_candidate(
+            titles,
+            rel_year,
+            float(item.get("popularity") or 0),
+            query_title,
+            target_year,
+            max_year_diff,
+        )
+        if score is not None and score > best_score:
+            best_score = score
+            best_path = backdrop
+    return f"https://image.tmdb.org/t/p/w1280{best_path}" if best_path else None
+
+
+def _get_backdrop_url(
+    title: str, year: str | None = None, is_series: bool = False
+) -> str | None:
     if not title:
         return None
-    # 1. Coba TMDB dengan API key resmi
+    target_year = int(year) if year else None
+
+    # 1. Coba TMDB dengan API key resmi (pakai primary_release_year agar film lama re-release tidak nyasar)
     tmdb_key = getattr(config, "TMDB_API_KEY", "") or os.getenv("TMDB_API_KEY", "")
     if tmdb_key:
-        for endpoint in ("movie", "multi"):
+        q = urllib.parse.quote(title)
+        searches: list[tuple[str, str, int | None]] = []
+        if is_series:
+            if target_year:
+                searches.append(("tv", f"&first_air_date_year={target_year}", 1))
+            searches.append(("tv", "", None))
+            searches.append(
+                ("movie", f"&primary_release_year={target_year}" if target_year else "", 1 if target_year else None)
+            )
+        else:
+            if target_year:
+                searches.append(("movie", f"&primary_release_year={target_year}", 0))
+                searches.append(("movie", "", 1))
+                searches.append(("tv", f"&first_air_date_year={target_year}", 0))
+                searches.append(("tv", "", 1))
+            else:
+                searches.append(("movie", "", None))
+                searches.append(("tv", "", None))
+
+        for endpoint, extra, max_diff in searches:
             try:
-                params = f"api_key={tmdb_key}&query={urllib.parse.quote(title)}"
-                if year and endpoint == "movie":
-                    params += f"&year={year}"
-                req = urllib.request.Request(
-                    f"https://api.themoviedb.org/3/search/{endpoint}?{params}",
-                    headers={"User-Agent": "Mozilla/5.0"},
+                url = f"https://api.themoviedb.org/3/search/{endpoint}?api_key={tmdb_key}&query={q}{extra}"
+                data = _fetch_json(url)
+                hit = _pick_tmdb_backdrop(
+                    data.get("results", []), title, target_year, max_diff
                 )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    data = json.loads(resp.read().decode())
-                    results = data.get("results", [])
-                    for item in results:
-                        if item.get("backdrop_path"):
-                            return f"https://image.tmdb.org/t/p/w1280{item['backdrop_path']}"
+                if hit:
+                    return hit
             except Exception:
                 pass
 
-    # 2. Coba Cinemeta (fallback gratis, tanpa API key)
-    for cat in ("movie", "series"):
+    # 2. Coba Cinemeta (fallback gratis, tanpa API key) dengan scoring judul & tahun
+    cats = ("series", "movie") if is_series else ("movie", "series")
+    max_diff = None if is_series else (1 if target_year else None)
+    for cat in cats:
         query = urllib.parse.quote(f"{title} {year}" if year else title)
         url = f"https://v3-cinemeta.strem.io/catalog/{cat}/top/search={query}.json"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode())
-                metas = data.get("metas", [])
-                if metas and metas[0].get("background"):
-                    return metas[0]["background"]
+            metas = _fetch_json(url).get("metas", [])
+            best_score = -1.0
+            best_bg = None
+            for idx, meta in enumerate(metas):
+                bg = meta.get("background")
+                if not bg:
+                    continue
+                rel_year = _extract_year(meta.get("releaseInfo") or meta.get("year"))
+                score = _score_candidate(
+                    [meta.get("name") or ""],
+                    rel_year,
+                    max(0.0, 10.0 - idx),
+                    title,
+                    target_year,
+                    max_diff,
+                )
+                if score is not None and score > best_score:
+                    best_score = score
+                    best_bg = bg
+            if best_bg:
+                return best_bg
         except Exception:
             pass
     return None
+
+
+_GENERIC_TITLE_RE = re.compile(
+    r"^(video|film|movie|real|gray|test|sample|clip|download|downloaded file|screen recording|vid|img|output|untitled)(\s*\d+)?$",
+    re.IGNORECASE,
+)
 
 
 def _movie_backdrop_thumb(path: Path) -> Path | None:
     """Ambil poster landscape (backdrop) film dari database.
     Jika ketemu, resize ke format landscape Telegram (maks 320 px) + watermark.
     """
-    title, year = _clean_movie_title(path.name)
+    title, year, is_series = _parse_media_query(path.name)
     if not title or len(title) < 2:
         return None
+    if year is None and not is_series and _GENERIC_TITLE_RE.match(title):
+        return None
 
-    backdrop_url = _get_backdrop_url(title, year)
+    backdrop_url = _get_backdrop_url(title, year, is_series=is_series)
     if not backdrop_url:
         return None
 
@@ -409,8 +578,9 @@ def _movie_backdrop_thumb(path: Path) -> Path | None:
             orig_w, orig_h = img.size
             if orig_w <= 0 or orig_h <= 0:
                 return None
-            target_w = THUMB_MAX_SIDE
-            target_h = max(1, round(THUMB_MAX_SIDE * (orig_h / orig_w)))
+            factor = min(1.0, THUMB_MAX_SIDE / max(orig_w, orig_h))
+            target_w = max(1, round(orig_w * factor))
+            target_h = max(1, round(orig_h * factor))
             resized = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
             resized.save(target, "JPEG", quality=90, optimize=True)
 
@@ -428,9 +598,10 @@ def _thumb(path: Path, meta):
     Telegram hanya menerima JPEG <=200 KB, sisi terpanjang <=320 px, jadi
     resolusi mengikuti batas itu dan tidak pernah di-upscale dari video kecil.
     """
-    backdrop = _movie_backdrop_thumb(path)
-    if backdrop:
-        return backdrop
+    if meta is not None or shutil.which("ffprobe") is None:
+        backdrop = _movie_backdrop_thumb(path)
+        if backdrop:
+            return backdrop
 
     if shutil.which("ffmpeg") is None:
         return None

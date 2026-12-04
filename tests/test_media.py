@@ -308,6 +308,95 @@ def test_document_media():
     print("dokumen media -> dikirim ulang sebagai media; .zip -> ditolak")
 
 
+def test_parse_media_query():
+    cases = [
+        ("Secrets.2026.1080p.WEB-DL.x264.AAC.2.0-N3X.mkv", ("Secrets", "2026", False)),
+        ("Andai.Waktu.Bisa.Diulang.Kembali.2026.720p.WEB-DL.mkv", ("Andai Waktu Bisa Diulang Kembali", "2026", False)),
+        ("1917.2019.1080p.BluRay.mkv", ("1917", "2019", False)),
+        ("1917.1080p.BluRay.mkv", ("1917", None, False)),
+        ("Blade.Runner.2049.2017.1080p.BluRay.mkv", ("Blade Runner 2049", "2017", False)),
+        ("Squid.Game.S01E01.1080p.NF.WEB-DL.mkv", ("Squid Game", None, True)),
+        ("Harry.Potter.and.the.Deathly.Hallows.Part.1.2010.1080p.mkv", ("Harry Potter and the Deathly Hallows Part 1", "2010", False)),
+    ]
+    for fn, expected in cases:
+        got = bot._parse_media_query(fn)
+        assert got == expected, f"{fn}: {got} != {expected}"
+    print("parse_media_query -> OK")
+
+
+def test_backdrop_matching():
+    orig_fetch = bot._fetch_json
+    orig_key = bot.config.TMDB_API_KEY
+    bot.config.TMDB_API_KEY = "dummy_key"
+    seen_urls = []
+
+    def fake_fetch_secrets_vs_hp(url, timeout=5):
+        seen_urls.append(url)
+        if "search/movie" in url and "primary_release_year=2026" in url:
+            return {
+                "results": [
+                    {"title": "Secrets on the Ranch", "release_date": "2026-01-11", "popularity": 20.0, "backdrop_path": "/ranch.jpg"},
+                    {"title": "Secrets", "release_date": "2026-11-29", "popularity": 2.1, "backdrop_path": "/secrets2026.jpg"},
+                ]
+            }
+        return {"results": [], "metas": []}
+
+    bot._fetch_json = fake_fetch_secrets_vs_hp
+    try:
+        url = bot._get_backdrop_url("Secrets", "2026", is_series=False)
+        assert url == "https://image.tmdb.org/t/p/w1280/secrets2026.jpg", url
+        assert any("primary_release_year=2026" in u for u in seen_urls), seen_urls
+    finally:
+        bot._fetch_json = orig_fetch
+        bot.config.TMDB_API_KEY = orig_key
+
+    # Jika hanya ada film tahun 2002 (Harry Potter) saat user minta 2026, wajib ditolak (None).
+    bot.config.TMDB_API_KEY = "dummy_key"
+
+    def fake_fetch_only_old_hp(url, timeout=5):
+        if "search/movie" in url and "primary_release_year=" not in url:
+            return {
+                "results": [
+                    {"title": "Harry Potter and the Chamber of Secrets", "release_date": "2002-11-13", "popularity": 50.0, "backdrop_path": "/hp.jpg"}
+                ]
+            }
+        return {"results": [], "metas": []}
+
+    bot._fetch_json = fake_fetch_only_old_hp
+    try:
+        url = bot._get_backdrop_url("Secrets", "2026", is_series=False)
+        assert url is None, f"film 2002 tidak boleh cocok dengan tahun 2026: {url}"
+    finally:
+        bot._fetch_json = orig_fetch
+        bot.config.TMDB_API_KEY = orig_key
+
+    # Fallback Cinemeta memilih judul persis ("Secrets") bukan "Secrets We Keep".
+    bot.config.TMDB_API_KEY = ""
+
+    def fake_fetch_cinemeta(url, timeout=5):
+        if "cinemeta" in url and "/movie/" in url:
+            return {
+                "metas": [
+                    {"name": "Secrets We Keep", "releaseInfo": "2026", "background": "https://bg/keep.jpg"},
+                    {"name": "Secrets", "releaseInfo": "2026", "background": "https://bg/secrets.jpg"},
+                ]
+            }
+        return {"metas": []}
+
+    bot._fetch_json = fake_fetch_cinemeta
+    try:
+        url = bot._get_backdrop_url("Secrets", "2026", is_series=False)
+        assert url == "https://bg/secrets.jpg", url
+    finally:
+        bot._fetch_json = orig_fetch
+        bot.config.TMDB_API_KEY = orig_key
+
+    # Nama file generik tanpa tahun tidak boleh mencari poster film acak.
+    assert bot._movie_backdrop_thumb(Path("/tmp/video_1234.mp4")) is None
+    assert bot._movie_backdrop_thumb(Path("/tmp/film.mp4")) is None
+    print("backdrop_matching -> OK")
+
+
 def main():
     expected = {
         "video.mp4": "video",
@@ -333,6 +422,8 @@ def main():
     test_thumb_watermark()
     test_thumb_rejected()
     test_document_media()
+    test_parse_media_query()
+    test_backdrop_matching()
 
     print("ALL MEDIA TESTS PASSED")
 
