@@ -16,7 +16,7 @@ import gdown
 import libtorrent as lt
 import yt_dlp
 
-from config import TORRENT_METADATA_TIMEOUT, TORRENT_PORT
+from config import ARIA2_CONNECTIONS, ARIA2_SPLIT, TORRENT_METADATA_TIMEOUT, TORRENT_PORT
 
 _GDRIVE_FOLDER = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
 _GDRIVE_FILE = re.compile(r"/d/([a-zA-Z0-9_-]{10,})")
@@ -33,16 +33,19 @@ _DHT_ROUTERS = (
 GDRIVE_RETRIES = 3
 
 
-def _retry(fn, attempts=GDRIVE_RETRIES, delay=3):
+def _retry(fn, attempts=GDRIVE_RETRIES, delay=3, cancel_event=None):
     last = None
     for attempt in range(attempts):
+        _check_cancel(cancel_event)
         try:
             return fn()
         except Exception as exc:
             last = exc
             if attempt == attempts - 1:
                 raise
-            time.sleep(delay * (attempt + 1))
+            for _ in range(delay * (attempt + 1)):
+                _check_cancel(cancel_event)
+                time.sleep(1)
     raise last
 
 
@@ -57,7 +60,7 @@ def parse_gdrive_url(url: str):
     return None
 
 
-def download_gdrive(url: str, dest_dir: Path, progress_cb=None) -> list:
+def download_gdrive(url: str, dest_dir: Path, progress_cb=None, cancel_event=None) -> list:
     """Unduh file atau folder Drive publik ke dest_dir.
 
     progress_cb(current, total) dipanggil berkala oleh gdown.
@@ -66,6 +69,7 @@ def download_gdrive(url: str, dest_dir: Path, progress_cb=None) -> list:
     if not parsed:
         raise ValueError("Link Google Drive tidak dikenali")
     kind, gid = parsed
+    _check_cancel(cancel_event)
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -77,8 +81,9 @@ def download_gdrive(url: str, dest_dir: Path, progress_cb=None) -> list:
                 quiet=True,
                 use_cookies=False,
                 retries=GDRIVE_RETRIES,
-            )
+            ), cancel_event=cancel_event
         )
+        _check_cancel(cancel_event)
         if not results:
             raise RuntimeError("Folder gagal diunduh atau kosong")
         return [Path(path) for path in results]
@@ -91,14 +96,15 @@ def download_gdrive(url: str, dest_dir: Path, progress_cb=None) -> list:
             use_cookies=False,
             progress=progress_cb,
             retries=GDRIVE_RETRIES,
-        )
+        ), cancel_event=cancel_event
     )
+    _check_cancel(cancel_event)
     if not path:
         raise RuntimeError("File gagal diunduh (link publik?)")
     return [Path(path)]
 
 
-def download_torrent(source: str, dest_dir: Path, progress_cb=None) -> list:
+def download_torrent(source: str, dest_dir: Path, progress_cb=None, cancel_event=None) -> list:
     """Unduh magnet atau file .torrent ke dest_dir.
 
     source: URI magnet: atau path file .torrent.
@@ -129,8 +135,17 @@ def download_torrent(source: str, dest_dir: Path, progress_cb=None) -> list:
         params["ti"] = lt.torrent_info(source)
         handle = session.add_torrent(params)
 
-    _wait_metadata(handle, progress_cb)
-    _wait_download(handle, progress_cb)
+    try:
+        _wait_metadata(handle, progress_cb, cancel_event)
+        _wait_download(handle, progress_cb, cancel_event)
+        _check_cancel(cancel_event)
+    except BaseException:
+        try:
+            handle.pause()
+            session.remove_torrent(handle)
+        except Exception:
+            pass
+        raise
 
     files = handle.get_torrent_info().files()
     paths = [dest_dir / entry.path for entry in files if entry.size > 0 and not entry.pad_file]
@@ -144,18 +159,26 @@ def _report(progress_cb, done, total, detail):
         progress_cb(done, total, detail)
 
 
-def _wait_metadata(handle, progress_cb) -> None:
+def _check_cancel(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Tugas dibatalkan")
+
+
+def _wait_metadata(handle, progress_cb, cancel_event=None) -> None:
     started = time.monotonic()
     while not handle.has_metadata():
+        _check_cancel(cancel_event)
         if time.monotonic() - started > TORRENT_METADATA_TIMEOUT:
             raise RuntimeError("Timeout menunggu metadata torrent")
         _report(progress_cb, 0, 0, "metadata")
         time.sleep(1)
+    _check_cancel(cancel_event)
     handle.resume()
 
 
-def _wait_download(handle, progress_cb) -> None:
+def _wait_download(handle, progress_cb, cancel_event=None) -> None:
     while True:
+        _check_cancel(cancel_event)
         status = handle.status()
         if status.errc.value() != 0:
             raise RuntimeError(f"Torrent error: {status.errc.message()}")
@@ -176,6 +199,7 @@ def _download_with_aria2(
     filename: str | None = None,
     headers: dict | None = None,
     progress_cb=None,
+    cancel_event=None,
 ) -> Path:
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -183,8 +207,8 @@ def _download_with_aria2(
     cmd = [
         "aria2c",
         "--dir", str(dest_dir),
-        "-x", "16",
-        "-s", "16",
+        "-x", str(ARIA2_CONNECTIONS),
+        "-s", str(ARIA2_SPLIT),
         "-j", "4",
         "-k", "1M",
         "-c",
@@ -221,22 +245,30 @@ def _download_with_aria2(
             return int(val * 1024)
         return int(val)
 
-    if proc.stdout:
-        for line in proc.stdout:
-            m = prog_regex.search(line)
-            if m and progress_cb:
-                cur_val, cur_u, tot_val, tot_u, pct, eta = m.groups()
-                try:
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                _check_cancel(cancel_event)
+                m = prog_regex.search(line)
+                if m and progress_cb:
+                    cur_val, cur_u, tot_val, tot_u, pct, eta = m.groups()
                     current = _parse_size(float(cur_val), cur_u)
                     total = _parse_size(float(tot_val), tot_u)
                     detail = f"{pct}% | ETA: {eta}" if eta else f"{pct}%"
                     progress_cb(current, total, detail)
-                except Exception:
-                    pass
-
-    proc.wait()
-    if proc.returncode != 0:
-        raise RuntimeError(f"aria2c gagal mengunduh (exit code {proc.returncode})")
+        _check_cancel(cancel_event)
+        return_code = proc.wait()
+        if return_code != 0:
+            raise RuntimeError(f"aria2c gagal mengunduh (exit code {return_code})")
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
 
     if filename and (dest_dir / filename).exists():
         return dest_dir / filename
@@ -252,6 +284,7 @@ def _download_stream(
     filename: str | None = None,
     headers: dict | None = None,
     progress_cb=None,
+    cancel_event=None,
 ) -> Path:
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +312,7 @@ def _download_stream(
 
         with open(target, "wb") as f:
             while True:
+                _check_cancel(cancel_event)
                 chunk = resp.read(chunk_size)
                 if not chunk:
                     break
@@ -295,14 +329,13 @@ def download_url(
     filename: str | None = None,
     headers: dict | None = None,
     progress_cb=None,
+    cancel_event=None,
 ) -> Path:
-    """Unduh URL memakai aria2c (16 parallel connections). Fallback ke streaming jika aria2c absen."""
+    """Unduh URL via aria2c; fallback streaming jika tidak tersedia."""
+    _check_cancel(cancel_event)
     if shutil.which("aria2c"):
-        try:
-            return _download_with_aria2(url, dest_dir, filename, headers, progress_cb)
-        except Exception:
-            pass
-    return _download_stream(url, dest_dir, filename, headers, progress_cb)
+        return _download_with_aria2(url, dest_dir, filename, headers, progress_cb, cancel_event)
+    return _download_stream(url, dest_dir, filename, headers, progress_cb, cancel_event)
 
 
 # ==========================================
@@ -431,13 +464,14 @@ def resolve_terabox(url: str) -> tuple[str, str | None]:
     raise RuntimeError("Gagal mengekstrak direct link TeraBox (link kedaluwarsa atau dibatasi)")
 
 
-def download_ytdlp(url: str, dest_dir: Path, progress_cb=None) -> list[Path]:
+def download_ytdlp(url: str, dest_dir: Path, progress_cb=None, cancel_event=None) -> list[Path]:
     """Unduh video dari 1000+ situs (YouTube, TikTok, IG, FB, dll.) via yt-dlp."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_tmpl = str(dest_dir / "%(title).100s.%(ext)s")
 
     def hook(d):
+        _check_cancel(cancel_event)
         if d.get("status") == "downloading" and progress_cb:
             current = d.get("downloaded_bytes", 0)
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -455,10 +489,12 @@ def download_ytdlp(url: str, dest_dir: Path, progress_cb=None) -> list[Path]:
     }
     if shutil.which("aria2c"):
         ydl_opts["external_downloader"] = "aria2c"
-        ydl_opts["external_downloader_args"] = ["-x", "16", "-s", "16", "-k", "1M"]
+        ydl_opts["external_downloader_args"] = ["-x", str(ARIA2_CONNECTIONS), "-s", str(ARIA2_SPLIT), "-k", "1M"]
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        _check_cancel(cancel_event)
         ydl.download([url])
+    _check_cancel(cancel_event)
 
     files = [p for p in dest_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
     if not files:

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import threading
 import unicodedata
 import urllib.parse
 import urllib.request
@@ -39,7 +40,7 @@ MENU_TEXT = (
     "• <b>Link Langsung HTTP/HTTPS</b> (video, zip, file apapun)\n"
     "• <b>YouTube, TikTok (no watermark), Reels, Twitter/X, FB</b>\n"
     "• <b>Torrent</b> (link magnet / file <code>.torrent</code>)\n\n"
-    "⚡ <b>Kecepatan:</b> Multi-koneksi aria2c (16 stream paralel).\n"
+    "⚡ <b>Kecepatan:</b> aria2 multi-koneksi (dapat disetel sesuai VPS).\n"
     "🎬 <b>Cover:</b> Poster landscape resmi (TMDB) + watermark otomatis.\n"
     "✂️ <b>Ukuran:</b> Video &gt; 2 GB otomatis dipotong rapi per part."
 )
@@ -72,6 +73,7 @@ LIMITS_TEXT = (
 _queues: dict = {}
 _queue_workers: dict = {}
 _running: dict = {}
+_active_cancel: dict = {}
 _pending_watermark: set = set()
 
 
@@ -161,6 +163,9 @@ def _queue_for(chat_id: int) -> asyncio.Queue:
 async def _enqueue(chat_id: int, message: Message, label: str, job) -> None:
     """Masukkan tugas ke antrian chat; kirim satu pesan status per tugas."""
     queue = _queue_for(chat_id)
+    if queue.qsize() >= config.MAX_QUEUE_SIZE:
+        await message.reply_text(f"❌ Antrean penuh (maks. {config.MAX_QUEUE_SIZE} tugas menunggu). Coba lagi setelah ada tugas selesai.")
+        return
     ahead = queue.qsize() + (1 if _running.get(chat_id) else 0)
     if ahead:
         status = await message.reply(f"🕒 Antrian #{ahead + 1}: {label}")
@@ -174,11 +179,22 @@ async def _queue_worker(chat_id: int) -> None:
     while True:
         status, job = await queue.get()
         _running[chat_id] = True
+        cancel_event = threading.Event()
+        _active_cancel[chat_id] = cancel_event
         try:
-            await job(status)
+            try:
+                await job(status, cancel_event)
+            except TypeError as exc:
+                # Backward-compatible for older in-process queue clients/tests.
+                if "positional argument" not in str(exc):
+                    raise
+                await job(status)
+        except InterruptedError:
+            await _safe_edit(status, "⛔ Tugas dibatalkan.")
         except Exception as exc:
             await _safe_edit(status, f"❌ Gagal: {html.escape(str(exc))}")
         finally:
+            _active_cancel.pop(chat_id, None)
             _running[chat_id] = False
             queue.task_done()
 
@@ -685,7 +701,12 @@ class _Progress:
         self.last_value = 0
         self.last_tick = time.monotonic()
 
+    def bind_cancel(self, event) -> None:
+        self.cancel_event = event
+
     async def update(self, current: int, total: int, detail: str = "") -> None:
+        if getattr(self, "cancel_event", None) and self.cancel_event.is_set():
+            raise InterruptedError("Tugas dibatalkan")
         now = time.monotonic()
         if now - self.last_edit < self.INTERVAL:
             return
@@ -819,9 +840,13 @@ async def _send_single(
     meta = _probe(path) if kind in ("video", "audio", "animation") else None
     thumb = _thumb(path, meta) if kind in ("video", "animation") else None
     base = {"chat_id": message.chat.id, "caption": caption, "progress": progress.update}
+    if getattr(progress, "cancel_event", None) and progress.cancel_event.is_set():
+        raise InterruptedError("Tugas dibatalkan")
 
     try:
         await _send_media(client, message, path, kind, meta, thumb, base)
+    except InterruptedError:
+        raise
     except Exception:
         if kind == "document":
             raise
@@ -847,6 +872,8 @@ async def _send_single(
 
 
 async def _send_file(client: Client, message: Message, path: Path, progress: _Progress) -> None:
+    if getattr(progress, "cancel_event", None) and progress.cancel_event.is_set():
+        raise InterruptedError("Tugas dibatalkan")
     size = path.stat().st_size
     max_bytes = config.MAX_UPLOAD_MB * 1024 * 1024
     kind = MEDIA_TYPES.get(path.suffix.lower(), "document")
@@ -880,6 +907,8 @@ async def _deliver(
         targets = paths
     else:
         # Banyak file: jadikan satu arsip supaya chat tidak dibanjiri pesan.
+        if getattr(progress, "cancel_event", None) and progress.cancel_event.is_set():
+            raise InterruptedError("Tugas dibatalkan")
         await progress.finish(f"📦 Membuat arsip dari {len(paths)} file...")
         # Arsip dibuat di luar root, kalau tidak zip akan memuat dirinya sendiri.
         archive = root.parent / root.name
@@ -887,13 +916,16 @@ async def _deliver(
         targets = [Path(f"{archive}.zip")]
 
     for index, path in enumerate(targets, 1):
+        if getattr(progress, "cancel_event", None) and progress.cancel_event.is_set():
+            raise InterruptedError("Tugas dibatalkan")
         progress.set_label(f"📤 Mengunggah {index}/{len(targets)}")
         await _send_file(client, message, path, progress)
 
 
 async def _handle_gdrive(client: Client, message: Message, url: str) -> None:
-    async def job(status):
+    async def job(status, cancel_event):
         progress = _Progress(status, "⬇️ Mengunduh dari Google Drive")
+        progress.bind_cancel(cancel_event)
         workdir = Path(tempfile.mkdtemp(prefix="gdrive_", dir=config.DOWNLOAD_DIR))
         try:
             kind = downloaders.parse_gdrive_url(url)
@@ -910,13 +942,17 @@ async def _handle_gdrive(client: Client, message: Message, url: str) -> None:
 
             loop = asyncio.get_running_loop()
             task = loop.run_in_executor(
-                None, downloaders.download_gdrive, url, workdir, on_progress
+                None, downloaders.download_gdrive, url, workdir, on_progress, cancel_event
             )
             while not task.done():
+                if cancel_event.is_set():
+                    raise InterruptedError("Tugas dibatalkan")
                 await asyncio.sleep(1)
                 await progress.update(state["current"], state["total"], state["detail"])
 
             paths = task.result()
+            if cancel_event.is_set():
+                raise InterruptedError("Tugas dibatalkan")
             progress.set_label(f"📤 Mengunggah {len(paths)} file")
             await _deliver(client, message, paths, progress, workdir)
             await progress.finish(f"✅ Selesai: {len(paths)} file terkirim")
@@ -927,8 +963,9 @@ async def _handle_gdrive(client: Client, message: Message, url: str) -> None:
 
 
 async def _handle_torrent(client: Client, message: Message, source: str) -> None:
-    async def job(status):
+    async def job(status, cancel_event):
         progress = _Progress(status, "⬇️ Mengunduh torrent")
+        progress.bind_cancel(cancel_event)
         workdir = Path(tempfile.mkdtemp(prefix="torrent_", dir=config.DOWNLOAD_DIR))
         try:
             state = {"done": 0, "total": 0, "detail": "mencari metadata..."}
@@ -938,13 +975,17 @@ async def _handle_torrent(client: Client, message: Message, source: str) -> None
 
             loop = asyncio.get_running_loop()
             task = loop.run_in_executor(
-                None, downloaders.download_torrent, source, workdir, on_progress
+                None, downloaders.download_torrent, source, workdir, on_progress, cancel_event
             )
             while not task.done():
+                if cancel_event.is_set():
+                    raise InterruptedError("Tugas dibatalkan")
                 await asyncio.sleep(1)
                 await progress.update(state["done"], state["total"], state["detail"])
 
             paths = task.result()
+            if cancel_event.is_set():
+                raise InterruptedError("Tugas dibatalkan")
             progress.set_label(f"📤 Mengunggah {len(paths)} file")
             await _deliver(client, message, paths, progress, workdir)
             await progress.finish(f"✅ Selesai: {len(paths)} file terkirim")
@@ -957,8 +998,9 @@ async def _handle_torrent(client: Client, message: Message, source: str) -> None
 async def _handle_direct_download(
     client: Client, message: Message, name: str, download_fn
 ) -> None:
-    async def job(status):
+    async def job(status, cancel_event):
         progress = _Progress(status, f"⬇️ Mengunduh dari {name}")
+        progress.bind_cancel(cancel_event)
         prefix = f"{name.lower().replace(' ', '_')}_"
         workdir = Path(tempfile.mkdtemp(prefix=prefix, dir=config.DOWNLOAD_DIR))
         try:
@@ -968,12 +1010,16 @@ async def _handle_direct_download(
                 state.update(current=current or 0, total=total or 0, detail=detail)
 
             loop = asyncio.get_running_loop()
-            task = loop.run_in_executor(None, download_fn, workdir, on_progress)
+            task = loop.run_in_executor(None, download_fn, workdir, on_progress, cancel_event)
             while not task.done():
+                if cancel_event.is_set():
+                    raise InterruptedError("Tugas dibatalkan")
                 await asyncio.sleep(1)
                 await progress.update(state["current"], state["total"], state["detail"])
 
             result = task.result()
+            if cancel_event.is_set():
+                raise InterruptedError("Tugas dibatalkan")
             paths = result if isinstance(result, list) else [result]
             progress.set_label(f"📤 Mengunggah {len(paths)} file")
             await _deliver(client, message, paths, progress, workdir)
@@ -995,16 +1041,21 @@ app = Client(
 
 async def _reupload_media(client: Client, message: Message, raw_name: str) -> None:
     """Dokumen media (video dikirim sebagai file) diunggah ulang sebagai media."""
-    async def job(status):
+    async def job(status, cancel_event):
         progress = _Progress(status, "⬇️ Mengunduh file")
+        progress.bind_cancel(cancel_event)
         workdir = Path(tempfile.mkdtemp(prefix="media_", dir=config.DOWNLOAD_DIR))
         try:
             safe_name = Path(raw_name).name or f"{message.id}{Path(raw_name).suffix}"
-            path = Path(
-                await message.download(
-                    file_name=str(workdir / safe_name), progress=progress.update
-                )
-            )
+            download_task = asyncio.create_task(message.download(
+                file_name=str(workdir / safe_name), progress=progress.update
+            ))
+            while not download_task.done():
+                if cancel_event.is_set():
+                    download_task.cancel()
+                    raise InterruptedError("Tugas dibatalkan")
+                await asyncio.sleep(0.5)
+            path = Path(await download_task)
             progress.set_label("📤 Mengunggah sebagai media")
             await _send_file(client, message, path, progress)
             await progress.finish("✅ Terkirim sebagai media")
@@ -1059,11 +1110,33 @@ async def _watermark_cmd(client: Client, message: Message) -> None:
 
 @app.on_message(filters.command(["batal", "cancel"]))
 async def _cancel(client: Client, message: Message) -> None:
-    was_waiting = message.chat.id in _pending_watermark
-    _pending_watermark.discard(message.chat.id)
-    await message.reply_text(
-        "Dibatalkan." if was_waiting else "Tidak ada yang perlu dibatalkan."
-    )
+    chat_id = message.chat.id
+    was_waiting = chat_id in _pending_watermark
+    _pending_watermark.discard(chat_id)
+    cancelled = False
+    event = _active_cancel.get(chat_id)
+    if event and not event.is_set():
+        event.set()
+        cancelled = True
+    queue = _queues.get(chat_id)
+    removed = 0
+    if queue and not queue.empty():
+        while not queue.empty():
+            item = queue.get_nowait()
+            removed += 1
+            await _safe_edit(item[0], "⛔ Tugas antrean dibatalkan.")
+            queue.task_done()
+    if cancelled:
+        reply = "⛔ Permintaan pembatalan diterima. Unduhan aktif berhenti saat checkpoint; unggahan Telegram dibatalkan saat transfer/progres berikutnya terdeteksi. Pesan yang sudah terkirim tidak dapat ditarik kembali."
+        if removed:
+            reply += f" {removed} tugas antrean juga dibatalkan."
+    elif removed:
+        reply = f"⛔ {removed} tugas antrean dibatalkan."
+    elif was_waiting:
+        reply = "Mode watermark dibatalkan."
+    else:
+        reply = "Tidak ada tugas aktif yang dapat dibatalkan."
+    await message.reply_text(reply)
 
 
 @app.on_callback_query(filters.regex(r"^(menu|wm):"))
@@ -1113,7 +1186,7 @@ async def _on_document(client: Client, message: Message) -> None:
         meta_dir = config.DOWNLOAD_DIR / "meta"
         path = Path(await message.download(file_name=str(meta_dir / f"{message.id}.torrent")))
         await _handle_torrent(client, message, str(path))
-        path.unlink(missing_ok=True)
+        # Source descriptor lives under downloads/meta; cleanup handled by periodic stale cleanup.
         return
 
     if Path(name).suffix not in MEDIA_TYPES:
