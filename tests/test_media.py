@@ -350,14 +350,14 @@ def test_backdrop_matching():
         bot._fetch_json = orig_fetch
         bot.config.TMDB_API_KEY = orig_key
 
-    # Jika hanya ada film tahun 2002 (Harry Potter) saat user minta 2026, wajib ditolak (None).
+    # Hanya judul exact dengan tahun exact yang boleh melewati pencarian fallback.
     bot.config.TMDB_API_KEY = "dummy_key"
 
     def fake_fetch_only_old_hp(url, timeout=5):
         if "search/movie" in url and "primary_release_year=" not in url:
             return {
                 "results": [
-                    {"title": "Harry Potter and the Chamber of Secrets", "release_date": "2002-11-13", "popularity": 50.0, "backdrop_path": "/hp.jpg"}
+                    {"title": "Secrets", "release_date": "2002-11-13", "popularity": 50.0, "backdrop_path": "/wrong-year.jpg"}
                 ]
             }
         return {"results": [], "metas": []}
@@ -365,12 +365,12 @@ def test_backdrop_matching():
     bot._fetch_json = fake_fetch_only_old_hp
     try:
         url = bot._get_backdrop_url("Secrets", "2026", is_series=False)
-        assert url is None, f"film 2002 tidak boleh cocok dengan tahun 2026: {url}"
+        assert url is None, f"poster dari tahun lain tidak boleh cocok: {url}"
     finally:
         bot._fetch_json = orig_fetch
         bot.config.TMDB_API_KEY = orig_key
 
-    # Fallback Cinemeta memilih judul persis ("Secrets") bukan "Secrets We Keep".
+    # Fallback Cinemeta mengharuskan exact title dan exact year; popularitas tidak mengatasi mismatch.
     bot.config.TMDB_API_KEY = ""
 
     def fake_fetch_cinemeta(url, timeout=5):
@@ -378,6 +378,7 @@ def test_backdrop_matching():
             return {
                 "metas": [
                     {"name": "Secrets We Keep", "releaseInfo": "2026", "background": "https://bg/keep.jpg"},
+                    {"name": "Secrets", "releaseInfo": "2025", "background": "https://bg/wrong-year.jpg"},
                     {"name": "Secrets", "releaseInfo": "2026", "background": "https://bg/secrets.jpg"},
                 ]
             }
@@ -390,6 +391,11 @@ def test_backdrop_matching():
     finally:
         bot._fetch_json = orig_fetch
         bot.config.TMDB_API_KEY = orig_key
+
+    assert bot._score_candidate(["Secrets We Keep"], 2026, 50, "Secrets", 2026, 0) is None
+    assert bot._score_candidate(["Secrets"], None, 50, "Secrets", 2026, 0) is None
+    assert bot._score_candidate(["Secrets"], 2025, 50, "Secrets", 2026, 0) is None
+    assert bot._score_candidate(["Secrets"], 2026, 0, "Secrets", 2026, 0) is not None
 
     # Nama file generik tanpa tahun tidak boleh mencari poster film acak.
     assert bot._movie_backdrop_thumb(Path("/tmp/video_1234.mp4")) is None
