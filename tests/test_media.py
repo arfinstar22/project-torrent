@@ -344,7 +344,7 @@ def test_backdrop_matching():
     bot._fetch_json = fake_fetch_secrets_vs_hp
     try:
         url = bot._get_backdrop_url("Secrets", "2026", is_series=False)
-        assert url == "https://image.tmdb.org/t/p/w1280/secrets2026.jpg", url
+        assert url == "https://image.tmdb.org/t/p/w780/secrets2026.jpg", url
         assert any("primary_release_year=2026" in u for u in seen_urls), seen_urls
     finally:
         bot._fetch_json = orig_fetch
