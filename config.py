@@ -17,6 +17,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 # Semua unduhan ditampung di sini, lalu dihapus setelah terkirim.
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", BASE_DIR / "downloads"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2000") or 2000)
+MAX_QUEUE_SIZE = max(1, int(os.getenv("MAX_QUEUE_SIZE", "10") or 10))
+ARIA2_CONNECTIONS = min(16, max(1, int(os.getenv("ARIA2_CONNECTIONS", "8") or 8)))
+ARIA2_SPLIT = min(16, max(1, int(os.getenv("ARIA2_SPLIT", str(ARIA2_CONNECTIONS)) or ARIA2_CONNECTIONS)))
 
 # The Movie Database (TMDB) untuk poster landscape (backdrop)
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
