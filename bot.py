@@ -261,6 +261,7 @@ def _probe(path: Path):
 
 THUMB_MAX_SIDE = 320
 THUMB_MAX_BYTES = 200 * 1024
+POSTER_SOURCE_SIZE = "w780"
 WATERMARK_FONTS = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
@@ -486,7 +487,7 @@ def _pick_tmdb_backdrop(
         if score is not None and score > best_score:
             best_score = score
             best_path = backdrop
-    return f"https://image.tmdb.org/t/p/w1280{best_path}" if best_path else None
+    return f"https://image.tmdb.org/t/p/{POSTER_SOURCE_SIZE}{best_path}" if best_path else None
 
 
 def _get_backdrop_url(
@@ -570,8 +571,10 @@ _GENERIC_TITLE_RE = re.compile(
 
 
 def _movie_backdrop_thumb(path: Path) -> Path | None:
-    """Ambil poster landscape (backdrop) film dari database.
-    Jika ketemu, resize ke format landscape Telegram (maks 320 px) + watermark.
+    """Ambil artwork film/seri beresolusi tinggi lalu siapkan JPEG thumb Telegram.
+
+    Sumber poster diambil dari TMDB ukuran w780; Telegram MTProto mensyaratkan
+    thumbnail JPEG <=200 KB dengan sisi terpanjang <=320 px.
     """
     title, year, is_series = _parse_media_query(path.name)
     if not title or len(title) < 2:
@@ -598,11 +601,18 @@ def _movie_backdrop_thumb(path: Path) -> Path | None:
             target_w = max(1, round(orig_w * factor))
             target_h = max(1, round(orig_h * factor))
             resized = img.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            resized.save(target, "JPEG", quality=90, optimize=True)
+            # Poster full-size disimpan sementara saja. Output harus memenuhi
+            # batas Telegram, dengan penurunan kualitas bertahap untuk file besar.
+            for quality in (92, 86, 78, 70, 62):
+                resized.save(target, "JPEG", quality=quality, optimize=True, progressive=True)
+                if 0 < target.stat().st_size <= THUMB_MAX_BYTES:
+                    break
 
         _watermark(target)
         if target.exists() and 0 < target.stat().st_size <= THUMB_MAX_BYTES:
-            return target
+            with Image.open(target) as thumb:
+                if max(thumb.size) <= THUMB_MAX_SIDE:
+                    return target
     except Exception:
         target.unlink(missing_ok=True)
     return None
