@@ -412,44 +412,46 @@ def _score_candidate(
     target_year: int | None,
     max_year_diff: int | None,
 ) -> float | None:
-    """Beri skor kecocokan kandidat TMDB/Cinemeta; None jika tahun jelas tidak cocok."""
-    if target_year is not None and max_year_diff is not None:
-        if rel_year is None or abs(rel_year - target_year) > max_year_diff:
+    """Skor kandidat hanya jika judul cocok kuat dan tahun terverifikasi.
+
+    Popularitas hanya pemutus seri setelah judul+tahun lolos, bukan kompensasi
+    untuk perbedaan nama atau tanggal rilis yang tidak diketahui.
+    """
+    if target_year is not None:
+        if rel_year is None or abs(rel_year - target_year) > (max_year_diff or 0):
             return None
 
     q_norm = _norm_title(query_title)
     q_stripped = re.sub(r"^(the|a|an)\s+", "", q_norm)
-    q_tokens = set(q_norm.split())
+    if not q_norm:
+        return None
 
     best_title_score = 0.0
     for raw in titles:
-        if not raw:
-            continue
-        c_norm = _norm_title(raw)
+        c_norm = _norm_title(raw or "")
         if not c_norm:
             continue
         c_stripped = re.sub(r"^(the|a|an)\s+", "", c_norm)
         if c_norm == q_norm:
             best_title_score = max(best_title_score, 1000.0)
-        elif c_stripped and c_stripped == q_stripped:
-            best_title_score = max(best_title_score, 850.0)
+        elif c_stripped == q_stripped:
+            best_title_score = max(best_title_score, 900.0)
         else:
-            c_tokens = set(c_norm.split())
-            overlap = len(q_tokens & c_tokens)
-            if overlap:
-                jaccard = overlap / len(q_tokens | c_tokens)
-                bonus = 300.0 if (q_norm in c_norm or c_norm in q_norm) else 0.0
-                best_title_score = max(best_title_score, bonus + 400.0 * jaccard)
+            # Kesamaan sebagian hanya diterima pada judul panjang dan dengan
+            # mayoritas token sama; tidak cocok hanya karena kata generik bersama.
+            q_tokens, c_tokens = set(q_norm.split()), set(c_norm.split())
+            if min(len(q_tokens), len(c_tokens)) >= 2:
+                overlap = len(q_tokens & c_tokens)
+                containment = overlap / min(len(q_tokens), len(c_tokens))
+                if containment >= 0.8:
+                    best_title_score = max(best_title_score, 500.0 + 300.0 * containment)
 
+    if best_title_score < 800.0:
+        return None
     year_score = 0.0
-    if target_year is not None and rel_year is not None:
-        if rel_year == target_year:
-            year_score = 500.0
-        elif abs(rel_year - target_year) == 1:
-            year_score = 100.0
-
+    if target_year is not None:
+        year_score = 500.0 if rel_year == target_year else 150.0
     return best_title_score + year_score + min(max(popularity, 0.0), 50.0)
-
 
 def _fetch_json(url: str, timeout: int = 5) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -504,17 +506,19 @@ def _get_backdrop_url(
         searches: list[tuple[str, str, int | None]] = []
         if is_series:
             if target_year:
-                searches.append(("tv", f"&first_air_date_year={target_year}", 1))
+                searches.append(("tv", f"&first_air_date_year={target_year}", 0))
             searches.append(("tv", "", None))
             searches.append(
-                ("movie", f"&primary_release_year={target_year}" if target_year else "", 1 if target_year else None)
+                ("movie", f"&primary_release_year={target_year}" if target_year else "", 0 if target_year else None)
             )
         else:
             if target_year:
                 searches.append(("movie", f"&primary_release_year={target_year}", 0))
-                searches.append(("movie", "", 1))
+                # Tahun file harus cocok persis; pencarian tanpa tahun tetap
+                # boleh, tetapi hasilnya difilter ketat di _score_candidate.
+                searches.append(("movie", "", 0))
                 searches.append(("tv", f"&first_air_date_year={target_year}", 0))
-                searches.append(("tv", "", 1))
+                searches.append(("tv", "", 0))
             else:
                 searches.append(("movie", "", None))
                 searches.append(("tv", "", None))
@@ -533,7 +537,7 @@ def _get_backdrop_url(
 
     # 2. Coba Cinemeta (fallback gratis, tanpa API key) dengan scoring judul & tahun
     cats = ("series", "movie") if is_series else ("movie", "series")
-    max_diff = None if is_series else (1 if target_year else None)
+    max_diff = 0 if target_year else None
     for cat in cats:
         query = urllib.parse.quote(f"{title} {year}" if year else title)
         url = f"https://v3-cinemeta.strem.io/catalog/{cat}/top/search={query}.json"
